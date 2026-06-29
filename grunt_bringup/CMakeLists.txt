@@ -41,6 +41,8 @@ install(PROGRAMS
   scripts/l2_ground_filter
   scripts/costmap_snapshot
   scripts/groundgrid_bag
+  scripts/groundgrid_eval
+  scripts/groundgrid_sweep
   scripts/usb_sentinel
   DESTINATION lib/${PROJECT_NAME}
 )

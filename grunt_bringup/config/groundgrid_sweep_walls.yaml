@@ -1,0 +1,58 @@
+# Sweep config targeting the "climbing walls past pavement edge" symptom.
+# Each capture replays the SAME bag slice (start_offset + playback_duration)
+# so terrain is held constant across param values. The orchestrator owns the
+# bag player — do NOT also run `ros2 bag play` in another terminal during
+# the sweep.
+#
+# Strategy: baseline = the current L2-tuned config, then permute each
+# of the four most-likely-relevant params independently. The baseline
+# is reasserted between sweeps so cross-talk is minimized — each
+# sweep's metric delta is attributable to one param.
+#
+# Run:
+#   ros2 run grunt_bringup groundgrid_sweep \
+#     /home/karim/ros2_ws/src/grunt/grunt_bringup/config/groundgrid_sweep_walls.yaml
+
+bag_path: /home/karim/bag_files/grunt/2026-05-28_11-31-45_run_gps_mission
+qos_overrides: /home/karim/ros2_ws/src/grunt/grunt_bringup/config/bag_play_qos.yaml
+
+# Section of the bag to compare across. Identified 2026-06-28 by operator
+# as a foliage-rich segment well-suited for "climbing walls" stress.
+# Sim-time at offset: 1779986039.331 (bag-start 1779985906.974 + 132.357 s,
+# ~2:12 of the 9:12 bag).
+start_offset: 132.357
+playback_duration: 8.0     # seconds to play before capturing; long enough
+                           # for GroundGrid to settle on the new viewport
+post_play_settle: 0.5      # buffer after playback ends before capturing
+
+baseline:
+  groundgrid/min_point_height_obstacle_thres: 0.15
+  groundgrid/min_ground_patch_detection_point_count_thres: 0.125
+  groundgrid/outlier_tolerance: 0.10
+  groundgrid/patch_size_change_distance: 15.0
+  groundgrid/min_outlier_detection_ground_confidence: 1.25
+  groundgrid/min_point_height_thres: 0.30
+
+sweeps:
+  # Stricter density requirement should starve vegetation cells from
+  # being classified as ground patches.
+  - param: groundgrid/min_ground_patch_detection_point_count_thres
+    values: [0.05, 0.125, 0.25, 0.40, 0.60]
+
+  # Tighter outlier band: once a good ground estimate is in, low
+  # foliage points get rejected as outliers above ground.
+  - param: groundgrid/outlier_tolerance
+    values: [0.03, 0.05, 0.10, 0.20]
+
+  # Lowering pushes outlier detection to bite at lower confidence,
+  # preventing vegetation from raising the estimate as easily.
+  - param: groundgrid/min_outlier_detection_ground_confidence
+    values: [0.50, 0.80, 1.25, 2.00]
+
+  # Larger patches sooner — smooths over single-tree contributions.
+  - param: groundgrid/patch_size_change_distance
+    values: [5.0, 8.0, 15.0, 25.0]
+
+  # Bonus: obstacle threshold sweep to characterize noise-floor regime.
+  - param: groundgrid/min_point_height_obstacle_thres
+    values: [0.05, 0.08, 0.10, 0.15, 0.20]

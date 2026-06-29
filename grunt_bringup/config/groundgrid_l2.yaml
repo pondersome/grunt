@@ -54,9 +54,21 @@ groundgrid_node:
     groundgrid/patch_size_change_distance: 15.0
 
     # min_ground_patch_detection_point_count_thres — min density for
-    # a patch to count as ground. Lower = more permissive, helps with
-    # L2's sparser far-range. Avia/Velodyne use 0.125; we match.
-    groundgrid/min_ground_patch_detection_point_count_thres: 0.125
+    # a patch to count as ground. Lower = more permissive (more cells
+    # trusted as ground); higher = stricter, more cells fall through
+    # to interpolation from neighbors.
+    #
+    # 2026-06-29 controlled sweep over 0.05..0.60 showed monotonic
+    # collapse of the "climbing walls past pavement edge" symptom as
+    # this value rises. 0.40 is the recommended baseline — biggest
+    # improvement before the over-strict "uniformly flat" failure
+    # mode. See ponderdocs/nav/docs/groundgrid_param_sweep_2026-06-28.md
+    # for the full analysis.
+    #
+    # Upstream Velodyne/Avia configs use 0.125; we diverge intentionally
+    # because grunt's foliage edges are a worse case than KITTI-style
+    # urban driving the upstream tuning was validated on.
+    groundgrid/min_ground_patch_detection_point_count_thres: 0.40
 
     # min_point_height_thres — above this height (m) the point is not
     # considered candidate ground. 0.30 m matches most seeds; grunt's
@@ -73,3 +85,24 @@ groundgrid_node:
     # max_threads — N100 has 4 cores. Reserve 1 for the rest of the
     # stack (costmap layers, BT, system_metrics). Drop from 8 to 3.
     groundgrid/max_threads: 3
+
+    # Map dimension — sized for nav obstacle avoidance, not site
+    # documentation. The local_costmap is 6×6 m centered on base_link
+    # and RPP's lookahead is ~0.6 m nominal, so 16 m (8 m radius) covers
+    # both with planner-horizon margin. Anything farther is wasted
+    # compute for the nav consumer.
+    #
+    # The rear half of the gridmap is "free" — symmetric topology means
+    # we get ~16 s of trailing-edge cache at 0.5 m/s, which has marginal
+    # value for back-out planning. Don't depend on it for safety.
+    #
+    # Site documentation (canopy mapping, persistent per-site elevation)
+    # is a separable product — different consumer with different cadence.
+    # Belongs in its own node/task. See backlog.
+    groundgrid/map_dimension: 16.0
+
+    # Cell resolution — fine enough to capture slope-edge transitions
+    # the costmap cares about. 0.20 m = 80×80 cells at 16 m dim, cheap
+    # to compute. Upstream baseline was 0.33 m; bring it down because
+    # we're aiming at obstacle inference, not just terrain shape.
+    groundgrid/map_resolution: 0.20

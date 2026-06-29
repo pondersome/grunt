@@ -1,0 +1,37 @@
+# grid_map_visualization config — exposes GroundGrid's elevation surface
+# as a PointCloud2 for compositing with the filtered cloud in Foxglove's
+# 3D panel. Phase B inspection aid.
+#
+# Each cell of GroundGrid's grid_map becomes a point at (cell_x, cell_y,
+# ground_height_z) in the map frame, letting you see the modeled ground
+# surface as a "carpet" of dots alongside the L2's actual non-ground returns.
+
+grid_map_visualization:
+  ros__parameters:
+    grid_map_topic: /groundgrid/grid_map
+
+    # Visualizations emitted:
+    grid_map_visualizations: [elevation_points, ground_confidence, map_outline]
+
+    # The "ground" layer is GroundGrid's estimated ground height per cell.
+    # Renders as PointCloud2 on /grid_map_visualization/elevation_points.
+    elevation_points:
+      type: point_cloud
+      params:
+        layer: ground
+
+    # The "groundpatch" layer is per-cell ground-detection confidence
+    # (0..1ish). Lighting up the points by confidence is a useful sanity
+    # check: low-confidence patches should be at the perimeter of the map
+    # and in sparse-LiDAR shadows.
+    ground_confidence:
+      type: point_cloud
+      params:
+        layer: groundpatch
+
+    # Footprint outline of the 120x120 m grid_map.
+    map_outline:
+      type: map_region
+      params:
+        color: 3289650
+        line_width: 0.05

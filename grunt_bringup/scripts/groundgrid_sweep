@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""GroundGrid parameter sweep orchestrator.
+
+Reads a YAML sweep config describing parameter ranges, mutates the live
+groundgrid_node via `ros2 param set`, replays a deterministic slice of a
+bag file (same bag offset every capture, so terrain is held constant
+across captures), then calls the `groundgrid_eval/capture` service to
+snapshot the result.
+
+Why bag-controlled replay: an earlier sweep design (2026-06-28) ran
+captures against a freely-looping bag and was invalidated because each
+capture saw different scenery. Apples-to-apples comparison requires
+identical input data, so this version takes ownership of the bag player.
+
+Sweep YAML format:
+    bag_path: /home/karim/bag_files/grunt/2026-05-28_11-31-45_run_gps_mission
+    qos_overrides: /home/karim/ros2_ws/src/grunt/grunt_bringup/config/bag_play_qos.yaml
+    start_offset: 270.0       # seconds from bag start — pick a section with
+                              # the terrain features you want to compare across
+    playback_duration: 8.0    # seconds to play before triggering capture;
+                              # long enough for GroundGrid to settle on the
+                              # new viewport after gridmap.move()
+    post_play_settle: 0.5     # buffer after playback before capture
+    baseline:                 # applied once at start, restored at end
+      groundgrid/min_point_height_obstacle_thres: 0.15
+    sweeps:
+      - param: groundgrid/min_point_height_obstacle_thres
+        values: [0.05, 0.10, 0.15, 0.20, 0.30]
+
+Each sweep is run sequentially. Between sweeps, the baseline is reasserted
+so cross-talk between dimensions is minimized.
+
+Usage:
+    groundgrid_sweep <sweep.yaml>
+"""
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import yaml
+
+
+def ros2(args, check=True):
+    """Run a ros2 CLI command, return stdout."""
+    result = subprocess.run(
+        ['ros2'] + args,
+        capture_output=True, text=True, check=False,
+    )
+    if check and result.returncode != 0:
+        print(f'ros2 {" ".join(args)} failed: {result.stderr.strip()}', file=sys.stderr)
+        sys.exit(1)
+    return result.stdout.strip()
+
+
+def set_param(node: str, param: str, value) -> None:
+    val_str = str(value).lower() if isinstance(value, bool) else str(value)
+    out = ros2(['param', 'set', node, param, val_str])
+    if 'successful' not in out.lower():
+        print(f'WARNING: param set may have failed: {out}', file=sys.stderr)
+
+
+def trigger_capture(service: str) -> bool:
+    out = ros2(['service', 'call', service, 'std_srvs/srv/Trigger'])
+    if 'success=True' in out:
+        return True
+    print(f'capture FAIL: {out}', file=sys.stderr)
+    return False
+
+
+class BagSlicePlayer:
+    """Plays a fixed slice of a bag (--start-offset + --playback-duration)
+    in the background, exits on its own when the slice ends. Provides
+    a `play_slice()` that waits for the slice to complete before returning.
+
+    Each call kills any previous instance first to guarantee the bag is
+    starting from the same offset cleanly.
+    """
+
+    def __init__(self, bag_path: str, qos_overrides: str, start_offset: float,
+                 duration: float, clock_hz: int = 100):
+        self.bag_path = bag_path
+        self.qos = qos_overrides
+        self.start_offset = start_offset
+        self.duration = duration
+        self.clock_hz = clock_hz
+        self.proc = None
+
+    def play_slice(self, post_settle: float = 0.5) -> None:
+        # Stop any prior instance — defensive; --playback-duration usually
+        # exits on its own but we may have been interrupted.
+        self.stop()
+        cmd = [
+            'ros2', 'bag', 'play', self.bag_path,
+            '--start-offset', str(self.start_offset),
+            '--playback-duration', str(self.duration),
+            '--clock', str(self.clock_hz),
+        ]
+        if self.qos:
+            cmd += ['--qos-profile-overrides-path', self.qos]
+        # New process group so we can SIGINT the whole tree cleanly later.
+        # Line-buffer the log file so writes flush as the player emits them,
+        # otherwise we lose all output if the player gets killed before its
+        # buffer naturally flushes.
+        log_path = Path('/tmp/groundgrid_sweep_bagplay.log')
+        self._logf = open(log_path, 'a', buffering=1)
+        self._logf.write(f'\n===== {time.strftime("%Y-%m-%d %H:%M:%S")} '
+                         f'offset={self.start_offset}s dur={self.duration}s =====\n')
+        self._logf.flush()
+        # CRITICAL: stdin=DEVNULL. The bag player has a keyboard-input thread
+        # that reads from controlling tty (SPACE pauses, etc.). Without this,
+        # the backgrounded subprocess gets SIGTTIN from the kernel and stops
+        # before any playback happens. Symptom: process state `Tl` in ps and
+        # zero log output.
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=self._logf,
+            stderr=subprocess.STDOUT,
+            preexec_fn=os.setpgrp,
+        )
+        # Startup overhead on a ~1 GB mcap bag with --start-offset can be
+        # slow (the player seeks through the bag to find the start position).
+        # Observed ~15-25 s for a 1.2 GB bag with a 132 s offset. Be very
+        # generous — successful captures aren't slowed by a high ceiling,
+        # only failed ones wait longer to give up.
+        sys.stdout.write(f'    bag slice playing... '); sys.stdout.flush()
+        t0 = time.monotonic()
+        try:
+            self.proc.wait(timeout=self.duration + 90.0)
+            sys.stdout.write(f'done in {time.monotonic() - t0:.1f}s\n')
+        except subprocess.TimeoutExpired:
+            sys.stdout.write(f'TIMEOUT after {time.monotonic() - t0:.1f}s '
+                             f'(see {log_path})\n')
+            self.stop()
+        finally:
+            try: self._logf.close()
+            except: pass
+            self._logf = None
+        time.sleep(post_settle)
+
+    def stop(self) -> None:
+        if self.proc is None or self.proc.poll() is not None:
+            self.proc = None
+            return
+        try:
+            os.killpg(os.getpgid(self.proc.pid), signal.SIGINT)
+            self.proc.wait(timeout=3.0)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.proc = None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('config', type=Path, help='Sweep YAML config')
+    ap.add_argument('--node', default='/groundgrid_node',
+                    help='Target node (default: /groundgrid_node)')
+    ap.add_argument('--service', default='/groundgrid_eval/capture',
+                    help='Capture service (default: /groundgrid_eval/capture)')
+    args = ap.parse_args()
+
+    cfg = yaml.safe_load(args.config.read_text())
+    baseline = cfg.get('baseline', {})
+    sweeps = cfg.get('sweeps', [])
+
+    bag_path = cfg.get('bag_path')
+    qos = cfg.get('qos_overrides', '')
+    start_offset = cfg.get('start_offset', 0.0)
+    duration = cfg.get('playback_duration', 8.0)
+    post_settle = cfg.get('post_play_settle', 0.5)
+    if not bag_path:
+        print('ERROR: bag_path is required in sweep config', file=sys.stderr)
+        sys.exit(1)
+
+    player = BagSlicePlayer(bag_path, qos, start_offset, duration)
+
+    print(f'== GroundGrid sweep ==')
+    print(f'  Config:        {args.config}')
+    print(f'  Node:          {args.node}')
+    print(f'  Service:       {args.service}')
+    print(f'  Bag:           {bag_path}')
+    print(f'  Start offset:  {start_offset}s into bag')
+    print(f'  Slice:         {duration}s of playback per capture')
+    print(f'  Sweeps:        {len(sweeps)} param(s), {sum(len(s["values"]) for s in sweeps)} capture(s) total')
+    print(f'  Per-capture:   ~{duration + post_settle + 3:.0f}s (param set + bag slice + settle + capture)')
+    print()
+
+    # Snapshot pre-sweep param values so we can restore at end.
+    original = {}
+    for s in sweeps:
+        param = s['param']
+        try:
+            out = ros2(['param', 'get', args.node, param])
+            # Output form: 'Double value is: 0.15'
+            original[param] = out.split('is:')[-1].strip()
+        except Exception as e:
+            print(f'WARN: could not snapshot {param}: {e}', file=sys.stderr)
+
+    # Apply baseline.
+    for k, v in baseline.items():
+        print(f'baseline: {k} = {v}')
+        set_param(args.node, k, v)
+
+    # Sweep each param independently, replaying the same bag slice and
+    # capturing after every value. The bag slice is identical for every
+    # capture, so any metric/visual difference is attributable to the
+    # param change, not changing terrain underneath.
+    n_total = 0
+    n_ok = 0
+    try:
+        for sweep in sweeps:
+            param = sweep['param']
+            values = sweep['values']
+            baseline_val = baseline.get(param, original.get(param))
+            print(f'\n-- sweeping {param} over {values} --')
+            for val in values:
+                set_param(args.node, param, val)
+                # Replay the same bag slice. The bag player exits when
+                # --playback-duration elapses.
+                player.play_slice(post_settle=post_settle)
+                ok = trigger_capture(args.service)
+                n_total += 1
+                marker = 'ok' if ok else 'FAIL'
+                print(f'  {param} = {val}  {marker}')
+                if ok:
+                    n_ok += 1
+            # restore this dim's value before moving to next sweep
+            if baseline_val is not None:
+                print(f'  reset: {param} = {baseline_val}')
+                set_param(args.node, param, baseline_val)
+    finally:
+        # Always restore originals and kill the player, even on interrupt.
+        print('\n== restoring originals ==')
+        for param, val in original.items():
+            if val:
+                set_param(args.node, param, val)
+        player.stop()
+
+    print(f'\nDone: {n_ok}/{n_total} captures successful')
+
+
+if __name__ == '__main__':
+    main()

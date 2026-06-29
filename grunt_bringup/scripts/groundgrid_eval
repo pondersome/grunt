@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""GroundGrid evaluation sidecar.
+
+Subscribes to the GroundGrid elevation image and PointCloud2 outputs, then
+captures a snapshot on demand via the `groundgrid_eval/capture` service.
+Each snapshot writes:
+  - <prefix>_ground.png      : the elevation surface as a colorized image
+  - <prefix>_meta.json       : metrics + current groundgrid_node param values
+                               + robot pose at capture time
+
+Metrics are designed to quantify the "climbing walls" symptom — i.e.,
+the elevation surface rising past the driveway edge into foliage. They
+operate on /elevation_points (grid_map_visualization's PointCloud2 of
+the 'ground' layer) in the odom frame, transformed to be radial from
+the robot's current base_link position.
+"""
+import json
+import math
+import struct
+import subprocess
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import rclpy
+from cv_bridge import CvBridge
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
+from sensor_msgs.msg import Image, PointCloud2
+from sensor_msgs_py import point_cloud2
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformListener, LookupException, ExtrapolationException
+import cv2
+
+
+# Parameters whose values are recorded with every capture so that batch
+# review can correlate metric deltas to the param that was set.
+TRACKED_PARAMS = [
+    'groundgrid/min_point_height_thres',
+    'groundgrid/min_point_height_obstacle_thres',
+    'groundgrid/outlier_tolerance',
+    'groundgrid/min_ground_patch_detection_point_count_thres',
+    'groundgrid/patch_size_change_distance',
+    'groundgrid/min_outlier_detection_ground_confidence',
+    'groundgrid/groundpatch_detection_minimum_thres',
+    'groundgrid/distance_factor',
+    'groundgrid/min_distance_factor',
+    'groundgrid/occupied_cells_decrease_factor',
+    'groundgrid/occupied_cells_point_count_factor',
+    'groundgrid/min_dist_squared',
+    'groundgrid/horizontal_point_ang_dist',
+    'groundgrid/point_count_cell_variance_thres',
+    'groundgrid/max_ring',
+    'groundgrid/map_dimension',
+    'groundgrid/map_resolution',
+]
+
+# Radial bin edges in meters. Picked to match the 16 m / 0.20 m gridmap
+# configuration: 1 m bins out to 8 m radius (the gridmap's reach).
+RADIAL_BIN_EDGES = np.arange(0.0, 9.0, 1.0)  # [0..1, 1..2, ..., 7..8]
+
+
+class GroundGridEval(Node):
+    def __init__(self):
+        super().__init__('groundgrid_eval')
+        self.declare_parameter('output_dir', '/home/karim/gg_eval')
+        self.declare_parameter('groundgrid_node', '/groundgrid_node')
+        self.declare_parameter('base_frame', 'grunt1/base_link')
+        self.declare_parameter('odom_frame', 'grunt1/odom')
+
+        self.output_dir = Path(self.get_parameter('output_dir').value)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.gg_node = self.get_parameter('groundgrid_node').value
+        self.base_frame = self.get_parameter('base_frame').value
+        self.odom_frame = self.get_parameter('odom_frame').value
+
+        self.bridge = CvBridge()
+        self.latest_image: Optional[Image] = None
+        self.latest_cloud: Optional[PointCloud2] = None
+
+        # SensorData QoS for both — image_transport and grid_map_visualization
+        # publish with reliability=reliable, history=keep_last,depth=N. Subscribing
+        # best_effort is compatible (rclcpp will pick the lower reliability).
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+
+        self.create_subscription(Image, '/groundgrid/grid_map_cv_ground', self._image_cb, qos)
+        self.create_subscription(PointCloud2, '/elevation_points', self._cloud_cb, qos)
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        # Param snapshot uses `ros2 param get` via subprocess rather than an
+        # rclpy parameter client — calling spin_until_future_complete from
+        # inside a service callback deadlocks the executor. subprocess is
+        # ~50 ms per param, fine for our snapshot use case.
+
+        self.srv = self.create_service(Trigger, 'groundgrid_eval/capture', self._capture)
+        self.get_logger().info(
+            f'Capture sidecar ready, output dir = {self.output_dir}'
+        )
+
+    def _image_cb(self, msg: Image) -> None:
+        self.latest_image = msg
+
+    def _cloud_cb(self, msg: PointCloud2) -> None:
+        self.latest_cloud = msg
+
+    def _capture(self, request, response):
+        if self.latest_image is None or self.latest_cloud is None:
+            response.success = False
+            response.message = 'No data yet — subscribers haven\'t received anything'
+            return response
+
+        ts_ms = self.get_clock().now().nanoseconds // 1_000_000
+        prefix = f'cap_{ts_ms}'
+
+        # 1. Save image (colorize if mono16 / mono8 for readability).
+        try:
+            img = self.bridge.imgmsg_to_cv2(self.latest_image, desired_encoding='passthrough')
+            if img.ndim == 2:
+                norm = cv2.normalize(img, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+                img = cv2.applyColorMap(norm, cv2.COLORMAP_VIRIDIS)
+            png_path = self.output_dir / f'{prefix}_ground.png'
+            cv2.imwrite(str(png_path), img)
+        except Exception as e:
+            response.success = False
+            response.message = f'Image save failed: {e}'
+            return response
+
+        # 2. Compute pointcloud metrics in radial bins around robot.
+        try:
+            metrics = self._compute_metrics(self.latest_cloud)
+        except Exception as e:
+            self.get_logger().warning(f'Metric computation failed: {e}')
+            metrics = {'error': str(e)}
+
+        # 3. Snapshot the groundgrid_node params at capture time.
+        params = self._snapshot_params()
+
+        meta = {
+            'timestamp_ms': ts_ms,
+            'image': png_path.name,
+            'metrics': metrics,
+            'params': params,
+        }
+        with open(self.output_dir / f'{prefix}_meta.json', 'w') as f:
+            json.dump(meta, f, indent=2)
+
+        response.success = True
+        response.message = f'Captured {prefix} ({len(metrics)} metrics)'
+        self.get_logger().info(response.message)
+        return response
+
+    def _compute_metrics(self, cloud: PointCloud2) -> dict:
+        # read_points returns a structured numpy array with named x/y/z fields
+        # (and any pad bytes between them). Stack the named columns to get a
+        # plain Nx3 float64 matrix.
+        struct = point_cloud2.read_points(
+            cloud, field_names=('x', 'y', 'z'), skip_nans=True,
+        )
+        if struct.size == 0:
+            return {'n_points': 0}
+        pts = np.stack([struct['x'], struct['y'], struct['z']], axis=-1).astype(np.float64)
+
+        # Get robot pose in cloud's frame so we can compute radii.
+        robot_xy = None
+        robot_z = None
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                cloud.header.frame_id, self.base_frame,
+                rclpy.time.Time(),  # latest
+            )
+            robot_xy = np.array([tf.transform.translation.x, tf.transform.translation.y])
+            robot_z = tf.transform.translation.z
+        except (LookupException, ExtrapolationException) as e:
+            self.get_logger().warning(f'TF lookup failed, using cloud centroid: {e}')
+            robot_xy = pts[:, :2].mean(axis=0)
+            robot_z = float(pts[:, 2].min())
+
+        dxy = pts[:, :2] - robot_xy
+        radii = np.linalg.norm(dxy, axis=1)
+        heights = pts[:, 2] - robot_z  # height relative to robot z
+
+        # Bin by radius.
+        per_ring = []
+        bin_edges = RADIAL_BIN_EDGES
+        for i in range(len(bin_edges) - 1):
+            mask = (radii >= bin_edges[i]) & (radii < bin_edges[i + 1])
+            if mask.sum() == 0:
+                per_ring.append({
+                    'r_lo': float(bin_edges[i]), 'r_hi': float(bin_edges[i + 1]),
+                    'n': 0,
+                })
+                continue
+            ring_h = heights[mask]
+            per_ring.append({
+                'r_lo': float(bin_edges[i]),
+                'r_hi': float(bin_edges[i + 1]),
+                'n': int(mask.sum()),
+                'h_p50': float(np.median(ring_h)),
+                'h_mean': float(np.mean(ring_h)),
+                'h_std': float(np.std(ring_h)),
+                'h_p05': float(np.percentile(ring_h, 5)),
+                'h_p95': float(np.percentile(ring_h, 95)),
+            })
+
+        # Radial slope: d(p50)/d(r) between consecutive rings.
+        radial_slope = []
+        for i in range(1, len(per_ring)):
+            a, b = per_ring[i - 1], per_ring[i]
+            if 'h_p50' in a and 'h_p50' in b:
+                dh = b['h_p50'] - a['h_p50']
+                dr = (b['r_lo'] + b['r_hi']) / 2 - (a['r_lo'] + a['r_hi']) / 2
+                radial_slope.append({
+                    'r_center': (b['r_lo'] + b['r_hi']) / 2,
+                    'slope': dh / dr if dr else 0.0,
+                })
+
+        # Wall signal: max p50 height past 4 m radius (slope shoulder zone).
+        far_p50s = [r['h_p50'] for r in per_ring if 'h_p50' in r and r['r_lo'] >= 4.0]
+        max_far_p50 = float(max(far_p50s)) if far_p50s else None
+
+        return {
+            'n_points': int(pts.shape[0]),
+            'robot_xy_in_cloud': [float(robot_xy[0]), float(robot_xy[1])],
+            'robot_z_in_cloud': float(robot_z),
+            'per_ring': per_ring,
+            'radial_slope': radial_slope,
+            'max_far_p50_height': max_far_p50,
+            'frac_above_robot_z': float(np.mean(heights > 0.0)),
+        }
+
+    def _snapshot_params(self) -> dict:
+        # Single-shot `ros2 param get <node> <param>` per tracked param.
+        # Output is like 'Double value is: 0.15' or 'Integer value is: 1024'.
+        # Parsed below into native types.
+        out = {}
+        for name in TRACKED_PARAMS:
+            try:
+                r = subprocess.run(
+                    ['ros2', 'param', 'get', self.gg_node, name],
+                    capture_output=True, text=True, timeout=2.0,
+                )
+                if r.returncode != 0:
+                    out[name] = None
+                    continue
+                line = r.stdout.strip()
+                # 'X value is: V' — type prefix, then value.
+                if ' value is: ' in line:
+                    kind, val = line.split(' value is: ', 1)
+                    kind = kind.lower().strip()
+                    val = val.strip()
+                    if kind == 'integer':
+                        out[name] = int(val)
+                    elif kind == 'double':
+                        out[name] = float(val)
+                    elif kind == 'boolean':
+                        out[name] = (val.lower() == 'true')
+                    else:
+                        out[name] = val
+                else:
+                    out[name] = line
+            except Exception as e:
+                out[name] = f'_err:{e}'
+        return out
+
+
+def main():
+    rclpy.init()
+    node = GroundGridEval()
+    try:
+        rclpy.spin(node)
+    finally:
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

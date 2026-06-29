@@ -1,0 +1,14 @@
+# QoS overrides for `ros2 bag play` so latched topics (tf_static, robot_description,
+# map, costmap) are republished with transient_local durability. Without these,
+# late-joining subscribers like ground-segmentation nodes never see the static
+# TF tree and report "two unconnected trees" — see task #95 phase B notes.
+/tf_static:
+  reliability: reliable
+  history: keep_last
+  depth: 10
+  durability: transient_local
+/robot_description:
+  reliability: reliable
+  history: keep_last
+  depth: 1
+  durability: transient_local
