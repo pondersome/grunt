@@ -141,19 +141,23 @@ TOPIC_TEMPLATES = [
     '/{prefix}/l2/points',
     '/{prefix}/l2/imu',
 
-    # --- TEMPORARY: custom L2 costmap-pipeline evaluation -------------
-    # These three audit the hand-rolled L2 ground-filter pipeline
-    # (l2_self_filter -> l2_ground_filter -> voxel_layer) under live
-    # mission conditions:
-    #   - points_obstacles: the filtered cloud the costmap actually
-    #     consumes (raw /l2/points above lets the filter be re-run
-    #     offline, but not audited live — per-cloud sparsity is a
-    #     runtime-only effect).
-    #   - voxel_layer / obstacle_layer: per-plugin costmap grids, so the
-    #     L2/voxel contribution can be separated from the sonar layer
-    #     (only the composed costmap is recorded above).
-    # REMOVE these three once GroundGrid is adopted and the hand-rolled
-    # filter is retired — see project_l2_traversability_study.md.
+    # --- L2 costmap-pipeline evaluation + GroundGrid replay ----------
+    # The L2 pipeline is:
+    #   points -> l2_self_filter -> points_filtered -> l2_ground_filter -> points_obstacles
+    # We record the intermediate AND terminal outputs so offline analysis
+    # can audit each stage without having to re-run the pipeline.
+    #
+    #   - points_filtered:  self-filter output, GroundGrid's canonical
+    #     input (task #95 replay). Recording it means bag-replay of
+    #     GroundGrid doesn't need to re-run l2_self_filter live in the
+    #     replay stack — points_filtered flows straight from the bag.
+    #   - points_obstacles: the filtered cloud the local_costmap actually
+    #     consumes today (hand-rolled ground filter). Retire this once
+    #     GroundGrid is adopted and the hand-rolled filter is dropped.
+    #   - voxel_layer / obstacle_layer: per-plugin costmap grids so the
+    #     L2/voxel contribution can be separated from the sonar layer.
+    # See project_l2_traversability_study.md for pipeline background.
+    '/{prefix}/l2/points_filtered',
     '/{prefix}/l2/points_obstacles',
     '/{prefix}/nav/local_costmap/voxel_layer',
     '/{prefix}/nav/local_costmap/obstacle_layer',

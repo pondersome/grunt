@@ -617,6 +617,34 @@ def check_sonar(prefix: str, c: TopicCollector) -> int:
     return 1
 
 
+def check_l2(prefix: str, c: TopicCollector) -> int:
+    section("L2 4D LiDAR")
+    if not process_alive("l2lidar_node"):
+        status("fail", "l2lidar_node process not running")
+        return 2
+    status("pass", "l2lidar_node process is running")
+
+    rate = c.rate(f"/{prefix}/l2/points")
+    if rate > 3:
+        status("pass", f"/{prefix}/l2/points at {rate:.1f} Hz")
+        return 0
+    if rate > 0:
+        status("warn", f"/{prefix}/l2/points at {rate:.1f} Hz (expected ~5)")
+        return 1
+    # Zero hz on raw. Differentiate causes:
+    #   - Process up but no data = driver quiesced (WORKMODE service),
+    #     network drop to the L2 dome, or hardware fault. A prior
+    #     debugging session that put the L2 into standby via WORKMODE
+    #     is the most common cause on this rig — the process stays
+    #     alive but no clouds flow. Health check caught this after a
+    #     mission was aborted with 0 L2 messages in the bag (2026-07-03).
+    status("fail",
+           f"/{prefix}/l2/points silent — process up but no clouds. "
+           "Check if L2 was quiesced (see workmode service on l2lidar_node) "
+           "or if the network to the dome is up.")
+    return 2
+
+
 def check_ntrip(prefix: str, c: TopicCollector) -> int:
     section("NTRIP client (RTK corrections)")
     if not process_alive("ntrip_client.*ntrip_ros"):
@@ -939,6 +967,7 @@ def main(argv=None) -> int:
     c.add(f"/{pfx}/bno055/imu")
     c.add(f"/{pfx}/pose")
     c.add(f"/{pfx}/sonar/cloud")
+    c.add(f"/{pfx}/l2/points")
     c.add(f"/{pfx}/rtk/rtcm")
     c.add(f"/{pfx}/rtk/navpvt")
     c.add(f"/{pfx}/battery_state", field="voltage")
@@ -966,6 +995,7 @@ def main(argv=None) -> int:
     total += check_bno055(args.prefix, c)
     total += check_p2os(args.prefix, c)
     total += check_sonar(args.prefix, c)
+    total += check_l2(args.prefix, c)
     total += check_ntrip(args.prefix, c)
     total += check_ublox(args.prefix, c)
     # Localization MUST run before check_nav2 — a stuck EKF or broken
