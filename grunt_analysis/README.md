@@ -36,15 +36,18 @@ grunt_analysis/
 │   ├── segdev.py                   # per-segment + planner + carrots
 │   ├── planner_audit.py            # plan-vs-segment + EKF jumps
 │   ├── onsets.py                   # fresh-onset + sonar marks
-│   └── costmap_render.py           # actual costmap PNGs at events
+│   ├── costmap_render.py           # actual costmap PNGs at events
+│   └── track_export.py             # RTK track JSON for God's Eye View
 ├── scripts/                        # thin entry-points
 │   ├── analyze_mission.py
 │   ├── analyze_segments.py
 │   ├── analyze_planner.py
 │   ├── analyze_onsets.py
-│   └── render_costmaps.py
+│   ├── render_costmaps.py
+│   └── export_track.py
 └── tests/
-    └── test_geo.py
+    ├── test_geo.py
+    └── test_track_export.py
 ```
 
 ## Tools — what to run when
@@ -62,6 +65,7 @@ questions when the report points at one.
 | See the actual recorded costmap at a moment (best evidence) | `python -m grunt_analysis.costmap_render` | `actual_costmap_<tag>_<label>.png` per event |
 | Audit ARCOS chassis stalls (cmd-vs-chassis dropouts, firmware stall flag, battery) | `python -m grunt_analysis.arcos` | `arcos_audit.md` |
 | Study L2 ground / traversability (per-cell ground model, drivable / obstacle classification) | `python -m grunt_analysis.traversability` | `traversability_report.md`, `traversability_classes.png` |
+| Replay a run on the God's Eye View globe (gev-robo robots layer) | `python -m grunt_analysis.track_export` | `<bag>_<robot>.json` (`gev-robo/track@1`) |
 
 ### Most useful for routine post-mission
 
@@ -124,6 +128,11 @@ PYTHONPATH=. python3 -m grunt_analysis.arcos <bag>
 # L2 ground / traversability study — no mission YAML needed
 PYTHONPATH=. python3 -m grunt_analysis.traversability <bag>
 
+# RTK track for God's Eye View — straight into a gev-robo checkout's
+# git-ignored track folder, listed in its index.json
+PYTHONPATH=. python3 -m grunt_analysis.track_export <bag> \
+    --into <gev-robo>/public/robo-data/tracks
+
 # Render costmaps at specific times (in addition to fresh onsets)
 PYTHONPATH=. python3 -m grunt_analysis.costmap_render <bag> \
     --mission-yaml <m> --at 120 --at 254 --at 329
@@ -140,6 +149,7 @@ Output (default — written next to the bag, or to `--out <dir>`):
 | `costmap_render` | `actual_costmap_<tag>_<label>.png` × N |
 | `arcos` | `arcos_audit.md` |
 | `traversability` | `traversability_report.md`, `traversability_classes.png` |
+| `track_export` | `<bag>_<robot>.json` (or `--out FILE`; `--into DIR` also updates `DIR/index.json`) |
 
 Override output dir with `--out /some/dir`. Pass `--site-yaml` to point
 at a different site (defaults to
@@ -212,6 +222,12 @@ Each of these adds new metric functions; the runner composes them.
 
 ## Status
 
+- 2026-12-15: `track_export` module — RTK track as `gev-robo/track@1`
+  JSON for the God's Eye View robots layer: one record per
+  `/<robot>/rtk/fix` (falls back to `fix_gated`) at its header stamp,
+  ellipsoid antenna height, with NavPVT heading / speed / carrier
+  solution / accuracy matched within 250 ms. The antenna offset (28 in on
+  grunt1) is applied on the GEV side, not here.
 - 2026-05-01: initial extract from chat-session sleuthing scripts.
 - 2026-05-20: `traversability` module — L2 ground/lane feasibility study
   (per-cell smoothed ground surface, drivable/caution/obstacle
