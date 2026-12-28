@@ -1,0 +1,73 @@
+#!/bin/bash
+# grunt-wait-for-zt — ExecStartPre helper for grunt.service.
+#
+# Problem it solves: Fast DDS's interfaceWhiteList (in grunt_bringup's
+# fastrtps_profiles.xml) matches local interface addresses at
+# participant creation time. If the ZeroTier overlay address isn't
+# bound yet when grunt's nodes come up — common on cellular / hotspot
+# deploys where ZT negotiation takes longer than DHCP — DDS silently
+# skips the ZT entry, binds localhost only, and then never rebinds
+# when the ZT interface appears later. Hal-side ros2 CLI and any
+# future cross-host DDS subscriber see grunt as invisible until the
+# grunt service is restarted. (Note: foxglove_bridge itself is NOT
+# affected — its WebSocket listener binds 0.0.0.0 and accepts
+# late-arriving interfaces fine. This matters for direct DDS reach.)
+#
+# What it does: polls `ip -4 addr` for the given overlay IP to appear
+# on any local interface. Returns 0 as soon as it does. Returns 0
+# after TIMEOUT regardless, so the robot still comes up on a
+# disconnected site — local operation must not be blocked by remote-
+# reach infrastructure.
+#
+# Install:
+#   sudo install -m 0755 \
+#     /home/karim/ros2_ws/src/grunt/install/autostart/grunt-wait-for-zt \
+#     /usr/local/bin/
+#
+# Called from grunt.service via:
+#   ExecStartPre=/usr/local/bin/grunt-wait-for-zt 10.147.20.30 90
+#
+# Related:
+#   ponderdocs/grunt/docs/l2_lidar/l2_offline_respawn_storm.md — the
+#     systemd/.bashrc trap writeup that surfaced the DDS-profile issue
+#   fastrtps_profiles.xml — the profile whose interfaceWhiteList needs
+#     this interface to exist at startup
+set -u
+
+if [[ $# -ne 2 ]]; then
+    echo "usage: $(basename "$0") <ipv4> <timeout-seconds>" >&2
+    exit 64  # EX_USAGE
+fi
+
+ip="$1"
+timeout="$2"
+
+# Validate timeout is numeric so a bad invocation doesn't quietly
+# turn into a zero-second wait.
+if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
+    echo "grunt-wait-for-zt: timeout must be a non-negative integer, got '$timeout'" >&2
+    exit 64
+fi
+
+# Fast path: if the address is already present, don't waste a second
+# on the first sleep.
+if ip -4 -o addr show | grep -q "inet ${ip}/"; then
+    echo "grunt-wait-for-zt: ${ip} already present — continuing"
+    exit 0
+fi
+
+echo "grunt-wait-for-zt: waiting up to ${timeout}s for ${ip} to appear on a local interface"
+for ((i = 1; i <= timeout; i++)); do
+    sleep 1
+    if ip -4 -o addr show | grep -q "inet ${ip}/"; then
+        echo "grunt-wait-for-zt: ${ip} up after ${i}s"
+        exit 0
+    fi
+done
+
+# Robot must still boot — fall through with success. Downstream nodes
+# will bind to whatever interfaces are present, and if ZT comes up
+# later a grunt service restart is needed to acquire it. The watchdog
+# follow-up (see storm doc) would automate that step.
+echo "grunt-wait-for-zt: ${ip} did not appear within ${timeout}s — starting anyway (local operation only; remote DDS reach will require a grunt restart once ZT is up)"
+exit 0
