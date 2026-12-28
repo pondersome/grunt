@@ -12,9 +12,10 @@ Conventions match grunt_bringup/launch/gps.rtk.launch.py:
     because TF frame names aren't subject to PushRosNamespace.
 
 Topics published (assuming defaults):
-  /<prefix>/<group>/points    PointCloud2  ~5.5 Hz
-  /<prefix>/<group>/imu       Imu          ~1 kHz
-  /tf_static                   l2 → l2_imu (the documented intrinsic L2 IMU offset)
+  /<prefix>/<group>/points               PointCloud2  ~5.5 Hz
+  /<prefix>/<group>/imu                  Imu          ~1 kHz
+  /<prefix>/<group>/min_trusted_range    Float64      transient_local (V2.x)
+  /tf_static                              l2 → l2_imu (the documented intrinsic L2 IMU offset)
 
 TF chain end-to-end (with URDF), V0.5 single-frame topology. Grunt keeps the
 legacy `l2` frame name (no `_link` suffix) for downstream-consumer continuity
@@ -84,10 +85,21 @@ def _build_group(context):
             },
         ],
         remappings=[
-            # Markgol's node hardcodes absolute topic names; remap to
-            # relative so PushRosNamespace prefixes them correctly.
-            ("/points",   "points"),
-            ("/imu/data", "imu"),
+            # Markgol's node composes absolute topic names as
+            #   platform_topic_id + "/" + l2_name + specific_topic_id
+            # With upstream defaults (platform_topic_id="", l2_name="l2lidar",
+            # specific_topic_id "/points" / "/imu" / "/min_trusted_range")
+            # it publishes /l2lidar/points, /l2lidar/imu, and
+            # /l2lidar/min_trusted_range. Remap to relative so
+            # PushRosNamespace prefixes them correctly.
+            #
+            # V2.1.1 note: /imu/data → /imu — markgol adopted the ROS 2
+            # topic-naming convention (design.ros2.org). Grunt's effective
+            # topic was already /<prefix>/l2/imu (we remapped the old
+            # absolute /imu/data → relative imu), so no downstream impact.
+            ("/l2lidar/points",            "points"),
+            ("/l2lidar/imu",               "imu"),
+            ("/l2lidar/min_trusted_range", "min_trusted_range"),
         ],
         respawn=True,
         respawn_delay=3.0,

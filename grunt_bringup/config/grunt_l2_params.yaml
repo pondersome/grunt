@@ -21,6 +21,12 @@
 #                          (~20 s) before the watchdog complains.
 #   • aggregateNframes: 38 — one full hemisphere scan per cloud, ~5.5 Hz
 #                          publish rate, suits Nav2's obstacle layer.
+#
+# Everything else adopts markgol's V2.1.1 defaults (see upstream
+# config/l2lidar_node.yaml). Factory calibration retained via
+# EnableCalibrationOVR: false — the override values and CalibrationFile
+# path in Mark's reference yaml are his per-unit (Herman1) characterization
+# and aren't appropriate for our unit without our own characterization.
 
 # Top-level key must be `/**:` (not `l2lidar_node:`) because the node runs
 # under a launch-pushed namespace (e.g. /grunt1/l2/l2lidar_node). The bare
@@ -44,11 +50,15 @@
     frame3d: true
     imu_adjust: false                   # see header comment
     aggregateNframes: 38                # ~5.5 Hz at hemisphere granularity
+    IMUPCtimeConstraint: 0.070          # V2.x: IMU/PC time-match window (s)
 
-    # ---------------- Range calibration ----------------
-    EnableCalRangeOVR: false
-    calRangeScale: 0.000978
-    calRangeBias: -365.625
+    # ---------------- Calibration override ----------------
+    # Factory calibration retained. Omit RangeScale/RangeBias/Alpha*/Beta*/
+    # Xi*/Theta* and the per-unit CalibrationFile — Mark's reference values
+    # are Herman1-specific, and ours would need a separate characterization
+    # pass before we'd want to assert them. Under this flag=false they are
+    # inert anyway; compile defaults apply.
+    EnableCalibrationOVR: false
 
     # ---------------- Watchdog ----------------
     watchdog_timeout_ms: 60000
