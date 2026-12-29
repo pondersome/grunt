@@ -9,9 +9,8 @@
 # skips the ZT entry, binds localhost only, and then never rebinds
 # when the ZT interface appears later. Hal-side ros2 CLI and any
 # future cross-host DDS subscriber see grunt as invisible until the
-# grunt service is restarted. (Note: foxglove_bridge itself is NOT
-# affected — its WebSocket listener binds 0.0.0.0 and accepts
-# late-arriving interfaces fine. This matters for direct DDS reach.)
+# grunt service is restarted. That includes operator control:
+# foxglove_bridge runs on HAL and reaches the robot by DDS over ZT.
 #
 # What it does: polls `ip -4 addr` for the given overlay IP to appear
 # on any local interface. Returns 0 as soon as it does. Returns 0
@@ -26,6 +25,10 @@
 #
 # Called from grunt.service via:
 #   ExecStartPre=/usr/local/bin/grunt-wait-for-zt 10.147.20.30 90
+#   TimeoutStartSec=150
+# TimeoutStartSec covers ExecStartPre and defaults to 90s. It must
+# exceed the wait, or systemd kills this script before it falls
+# through and grunt never starts offline.
 #
 # Related:
 #   ponderdocs/grunt/docs/l2_lidar/l2_offline_respawn_storm.md — the
@@ -67,7 +70,6 @@ done
 
 # Robot must still boot — fall through with success. Downstream nodes
 # will bind to whatever interfaces are present, and if ZT comes up
-# later a grunt service restart is needed to acquire it. The watchdog
-# follow-up (see storm doc) would automate that step.
+# later a grunt service restart is needed to acquire it.
 echo "grunt-wait-for-zt: ${ip} did not appear within ${timeout}s — starting anyway (local operation only; remote DDS reach will require a grunt restart once ZT is up)"
 exit 0
