@@ -102,7 +102,9 @@ def _build_group(context):
             ("/l2lidar/min_trusted_range", "min_trusted_range"),
         ],
         respawn=True,
-        respawn_delay=3.0,
+        # The driver exits when the L2 is off. A short delay here causes constant
+        # DDS participant churn, which loads the CPU and can upset other nodes.
+        respawn_delay=60.0,
     ))
 
     # Self-return filter: drops points inside a static cuboid
