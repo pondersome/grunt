@@ -62,6 +62,8 @@
 
     # ---------------- Watchdog ----------------
     watchdog_timeout_ms: 60000
+    # Stay up and retry when the L2 is off, instead of exiting and respawning.
+    reconnect_interval_ms: 2000
 
     # ---------------- IMU publishing ----------------
     enable_IMU_publishing: true
