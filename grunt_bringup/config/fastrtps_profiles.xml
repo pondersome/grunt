@@ -45,25 +45,20 @@
               <address>10.147.20.30</address>
             </udpv4>
           </locator>
-          <!-- betty  -->
+          <!-- Each listed peer costs up to maxInitialPeersRange packets per announcement, so list only live hosts. -->
+          <!-- betty
           <locator>
             <udpv4>
               <address>10.147.20.31</address>
             </udpv4>  
           </locator> -->
-          <!-- hal  -->
-          <locator>
-            <udpv4>
-              <address>10.147.20.20</address>
-            </udpv4>
-          </locator> -->
-          <!-- wilma  -->
+          <!-- wilma
           <locator>
             <udpv4>
               <address>10.147.20.33</address>
             </udpv4>
           </locator> -->
-          <!-- bambam -->
+          <!-- bambam
           <locator>
             <udpv4>
               <address>10.147.20.35</address>
