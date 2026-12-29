@@ -68,6 +68,11 @@ Environment=GRUNT_PREFIX=grunt1
 Environment=HOME=/home/karim
 WorkingDirectory=/home/karim/ros2_ws
 
+# Fast DDS profile: UDP on localhost and ZeroTier only, explicit peers.
+# Must be set here because `bash -c` does not read ~/.bashrc. Keep it
+# the same in grunt.service so the whole stack uses one DDS configuration.
+Environment=FASTRTPS_DEFAULT_PROFILES_FILE=/home/karim/ros2_ws/install/grunt_bringup/share/grunt_bringup/config/fastrtps_profiles.xml
+
 ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && source /home/karim/ros2_ws/install/setup.bash && exec ros2 launch grunt_nav nav_standalone.launch.py prefix:=${GRUNT_PREFIX} nav_mode:=%i'
 
 # Record the just-started mode in the tmpfs register so
